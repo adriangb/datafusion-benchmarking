@@ -81,15 +81,14 @@ pub fn bench_mode(shared_env: &HashMap<String, String>) -> Result<BenchMode> {
     }
 }
 
-/// A `dfbench` invocation that `interleave.py` can drive, minus `--query`.
+/// A `dfbench` invocation that `interleave.py` can drive. It runs every query
+/// of the benchmark in one baseline and one branch process.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Suite {
     /// The `dfbench` subcommand and its arguments, without `-o`.
     pub args: Vec<String>,
     /// The file name `bench.sh` gives this benchmark under `results/<side>/`.
     pub results_filename: String,
-    /// The query ids, in the `--queries` syntax of `interleave.py`.
-    pub queries: String,
 }
 
 /// The interleavable form of `bench`, or `None` if the runner has none.
@@ -109,7 +108,6 @@ pub async fn suite(bench: &str, bench_benchmarks: &Path) -> Result<Option<Suite>
         return Ok(Some(Suite {
             args,
             results_filename,
-            queries: "1-22".into(),
         }));
     }
     let Some((data, queries_dir, pushdown)) = clickbench_layout(bench) else {
@@ -126,14 +124,9 @@ pub async fn suite(bench: &str, bench_benchmarks: &Path) -> Result<Option<Suite>
         "--queries-path".into(),
         path_arg(&queries_path),
     ]);
-    let names = sql_file_names(&queries_path).await?;
-    let Some(queries) = query_id_range(&names) else {
-        bail!("no qN.sql files in {}", queries_path.display());
-    };
     Ok(Some(Suite {
         args,
         results_filename: format!("{bench}.json"),
-        queries,
     }))
 }
 
@@ -170,28 +163,6 @@ fn without_flag(args: Vec<String>, flag: &str) -> Vec<String> {
 
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-async fn sql_file_names(dir: &Path) -> Result<Vec<String>> {
-    let mut entries = tokio::fs::read_dir(dir)
-        .await
-        .with_context(|| format!("reading {}", dir.display()))?;
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    Ok(names)
-}
-
-/// `0-N` for files `q0.sql` .. `qN.sql`. `dfbench clickbench` numbers its
-/// queries by these files, and `interleave.py` needs the ids up front.
-fn query_id_range(file_names: &[String]) -> Option<String> {
-    let ids: Vec<u32> = file_names
-        .iter()
-        .filter_map(|n| n.strip_prefix('q')?.strip_suffix(".sql")?.parse().ok())
-        .collect();
-    let max = ids.iter().max()?;
-    Some(format!("{}-{max}", ids.iter().min()?))
 }
 
 /// One side of an interleaved run.
@@ -255,8 +226,6 @@ pub fn command(
         args.extend(["--max-time".into(), max_time.to_string()]);
     }
     args.extend([
-        "--queries".into(),
-        suite.queries.clone(),
         "--baseline".into(),
         side_command(suite, base, spill_dir),
         "--branch".into(),
@@ -422,7 +391,6 @@ mod tests {
             ]
         );
         assert_eq!(suite.results_filename, "tpch_sf10.json");
-        assert_eq!(suite.queries, "1-22");
 
         let mem = suite_or_panic("tpch_mem").await;
         assert!(mem.args.contains(&"-m".to_string()));
@@ -436,25 +404,6 @@ mod tests {
     #[tokio::test]
     async fn clickbench_suites_follow_bench_sh() {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["queries/clickbench/queries", "queries/clickbench/extended"] {
-            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
-        }
-        for i in 0..=42 {
-            std::fs::write(
-                dir.path()
-                    .join(format!("queries/clickbench/queries/q{i}.sql")),
-                "",
-            )
-            .unwrap();
-        }
-        for i in 0..=7 {
-            std::fs::write(
-                dir.path()
-                    .join(format!("queries/clickbench/extended/q{i}.sql")),
-                "",
-            )
-            .unwrap();
-        }
         let root = dir.path().display().to_string();
 
         let s = suite("clickbench_partitioned", dir.path())
@@ -472,7 +421,6 @@ mod tests {
             ]
         );
         assert_eq!(s.results_filename, "clickbench_partitioned.json");
-        assert_eq!(s.queries, "0-42");
 
         let s = suite("clickbench_pushdown", dir.path())
             .await
@@ -486,7 +434,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.args[2], format!("{root}/data/hits.parquet"));
-        assert_eq!(s.queries, "0-7");
 
         let s = suite("clickbench_1", dir.path()).await.unwrap().unwrap();
         assert_eq!(s.args[2], format!("{root}/data/hits.parquet"));
@@ -497,21 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn query_id_range_ignores_other_files() {
-        let names: Vec<String> = ["q2.sql", "q0.sql", "q1.sql", "README.md", "qx.sql"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(query_id_range(&names).as_deref(), Some("0-2"));
-        assert_eq!(query_id_range(&[]), None);
-    }
-
-    #[test]
     fn command_passes_each_side_its_env_and_output() {
         let suite = Suite {
             args: vec!["tpch".into(), "--path".into(), "/b/data/tpch_sf1".into()],
             results_filename: "tpch_sf1.json".into(),
-            queries: "1-22".into(),
         };
         let base_env = vec!["DATAFUSION_RUNTIME_MEMORY_LIMIT=1G".to_string()];
         let branch_env = vec!["RUST_LOG=a b".to_string()];
@@ -544,8 +480,6 @@ mod tests {
                 "6",
                 "--max-time",
                 "30",
-                "--queries",
-                "1-22",
                 "--baseline",
                 "env DATAFUSION_RUNTIME_MEMORY_LIMIT=1G TMPDIR=/spill \
                  /base/target/release/dfbench tpch --path /b/data/tpch_sf1 \

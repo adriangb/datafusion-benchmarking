@@ -156,7 +156,7 @@ Per-side env vars override shared env vars when both set the same key.
 
 ### Interleaved runs
 
-By default the runner measures every iteration of the baseline, then every iteration of the changed side. A slow period on the node then affects one side only. Interleave mode runs both sides through DataFusion's [`benchmarks/interleave.py`](https://github.com/apache/datafusion/pull/27978) instead:
+By default the runner measures every iteration of the baseline, then every iteration of the changed side. A slow period on the node then affects one side only. Interleave mode runs both sides through DataFusion's [`benchmarks/interleave.py`](https://github.com/apache/datafusion/blob/main/benchmarks/interleave.py) instead. One baseline and one branch process run all queries of a benchmark, and the script alternates single iterations between them:
 
 ```yaml
 run benchmark tpch10 clickbench_partitioned
@@ -174,7 +174,7 @@ For each query, the script starts a fresh baseline and changed `dfbench` process
 | `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: the minimum number of pairs per query. |
 | `INTERLEAVE_MAX_TIME` | unset | `--max-time`: the seconds per query, summed over both sides. With it, a query stops early once the ratio is precise enough. |
 
-Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a `dfbench` on both sides that accepts `--lockstep-in`. Any other benchmark, or a run without that support, runs sequentially. A baseline from before [apache/datafusion#27978](https://github.com/apache/datafusion/pull/27978) is such a case.
+Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a `dfbench` on both sides that accepts `--lockstep-in`. Any other benchmark, or a run without that support, runs sequentially.
 
 The result comment has a **Mode:** line. It says which mode ran and lists each benchmark that fell back to a sequential run, with the reason. The resource usage of an interleaved run covers both sides together, because both processes run at the same time.
 
