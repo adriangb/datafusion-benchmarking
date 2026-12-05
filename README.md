@@ -154,6 +154,30 @@ changed:
 
 Per-side env vars override shared env vars when both set the same key.
 
+### Interleaved runs
+
+By default the runner measures every iteration of the baseline, then every iteration of the changed side. A slow period on the node then affects one side only. Interleave mode runs both sides through DataFusion's [`benchmarks/interleave.py`](https://github.com/apache/datafusion/blob/main/benchmarks/interleave.py) instead. One baseline and one branch process run all queries of a benchmark, and the script alternates single iterations between them:
+
+```yaml
+run benchmark tpch10 clickbench_partitioned
+env:
+  BENCH_MODE: interleave
+  INTERLEAVE_ITERATIONS: "10"
+  INTERLEAVE_MAX_TIME: "60"
+```
+
+For each query, the script starts a fresh baseline and changed `dfbench` process. It alternates single iterations between them in ABBA order through `--lockstep-in` / `--lockstep-out`. Each side writes its usual results JSON, so the comparison tables are the same as in a sequential run.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BENCH_MODE` | `sequential` | `sequential` or `interleave`. Any other value fails the job. |
+| `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: the minimum number of pairs per query. |
+| `INTERLEAVE_MAX_TIME` | unset | `--max-time`: the seconds per query, summed over both sides. With it, a query stops early once the ratio is precise enough. |
+
+Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a `dfbench` on both sides that accepts `--lockstep-in`. Any other benchmark, or a run without that support, runs sequentially.
+
+The result comment has a **Mode:** line. It says which mode ran and lists each benchmark that fell back to a sequential run, with the reason. The resource usage of an interleaved run covers both sides together, because both processes run at the same time.
+
 ### Pod size and CPU architecture
 
 A run gets the controller's default pod: 12 vCPU, 65Gi of memory, on an ARM `c4a` node. A `resources:` block asks for something else:
@@ -338,6 +362,7 @@ controller/                Rust controller crate
     runner/
       monitor.rs           Peak/avg RSS, CPU and spill sampling per benchmark invocation
       pool_peak.rs         Per-query `pool_peak_bytes` from the results JSON (dfbench and SQL-harness suites)
+      interleave.rs        `BENCH_MODE: interleave`: ABBA base/branch runs through `interleave.py`
 runner/                    Benchmark runner container (builds project, runs benchmarks, posts results)
 queries/                   SQL query files for ClickBench
 scripts/                   Legacy benchmark scripts (reference)

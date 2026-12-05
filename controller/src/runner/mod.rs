@@ -7,6 +7,7 @@ pub mod criterion;
 pub mod criterion_sharding;
 pub mod execution;
 pub mod git;
+pub mod interleave;
 pub mod monitor;
 pub mod pool_peak;
 pub mod poster;
