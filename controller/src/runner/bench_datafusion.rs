@@ -44,6 +44,7 @@ pub const SHARD_SUPPORT: ShardSupport = ShardSupport::SingleWorkerOnly(
     "DataFusion setup does not yet support uniform discovery and batched subset execution",
 );
 use crate::runner::git;
+use crate::runner::interleave::{self, BenchMode, InterleaveOptions};
 use crate::runner::monitor::{self, ResourceStats};
 use crate::runner::pool_peak::{self, BenchPeaks};
 use crate::runner::poster::CommentPoster;
@@ -55,6 +56,8 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     SHARD_SUPPORT.validate_execution(config.shard)?;
     let repo_url = config.repo_url();
     let benchmarks = &config.benchmarks;
+    // Before any clone, so a bad value fails the job at once.
+    let mode = interleave::bench_mode(&config.shared_env_vars)?;
 
     let branch_dir = PathBuf::from("/workspace/datafusion-branch");
     let base_dir = PathBuf::from("/workspace/datafusion-base");
@@ -203,6 +206,9 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     // Per-query pool peaks, attributed to the invocation that wrote them.
     let mut base_peaks: Vec<BenchPeaks> = Vec::new();
     let mut branch_peaks: Vec<BenchPeaks> = Vec::new();
+    // One run covers both sides, so its stats belong to neither column.
+    let mut interleaved_stats_list: Vec<(String, ResourceStats)> = Vec::new();
+    let mut outcomes: Vec<(String, interleave::Outcome)> = Vec::new();
 
     let bench_dir_str = bench_benchmarks.to_string_lossy().to_string();
 
@@ -228,6 +234,14 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
                 .get(bench)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            if matches!(mode, BenchMode::Interleave(_)) {
+                outcomes.push((
+                    bench.clone(),
+                    interleave::Outcome::Sequential {
+                        reason: "Criterion benchmarks do not support interleaving".into(),
+                    },
+                ));
+            }
             info!("** Setting up data for criterion bench {bench} **");
             setup_criterion_data(bench, &branch_dir, &base_dir).await;
 
@@ -291,6 +305,23 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
             results_dir: &branch_results_dir,
             extra_env: &changed_extra_env,
         };
+        if let BenchMode::Interleave(options) = &mode {
+            match run_interleaved(bench, options, &base, &branch, &bench_benchmarks).await? {
+                Ok((stats, new_base_peaks, new_branch_peaks)) => {
+                    outcomes.push((bench.clone(), interleave::Outcome::Interleaved));
+                    base_peaks.extend(new_base_peaks);
+                    branch_peaks.extend(new_branch_peaks);
+                    if let Some(stats) = stats {
+                        interleaved_stats_list.push((bench.clone(), stats));
+                    }
+                    continue;
+                }
+                Err(reason) => {
+                    warn!("{bench} runs sequentially: {reason}");
+                    outcomes.push((bench.clone(), interleave::Outcome::Sequential { reason }));
+                }
+            }
+        }
         for (side, stats_list, peaks) in [
             (&base, &mut base_stats_list, &mut base_peaks),
             (&branch, &mut branch_stats_list, &mut branch_peaks),
@@ -381,7 +412,11 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         report.push_str(&critcmp);
     }
 
-    let resource_section = format_resource_section(&base_stats_list, &branch_stats_list);
+    let resource_section = format_resource_section(
+        &base_stats_list,
+        &branch_stats_list,
+        &interleaved_stats_list,
+    );
     let limit_requested = pool_peak::memory_limit_requested([
         &config.shared_env_vars,
         &config.baseline_env_vars,
@@ -401,6 +436,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         &config.comment_url,
         &comparison.line(),
         &config_block,
+        &interleave::mode_section(&mode, &outcomes),
         &report,
         &resource_section,
         &pool_section,
@@ -570,6 +606,76 @@ async fn run_shell_bench(
     Ok((stats, peaks))
 }
 
+/// Run `bench` on both sides at once through `interleave.py`.
+///
+/// The inner `Err` is the reason `bench` cannot interleave on this run. The
+/// caller then runs it sequentially. The outer `Err` is a failed run.
+#[allow(clippy::type_complexity)]
+async fn run_interleaved(
+    bench: &str,
+    options: &InterleaveOptions,
+    base: &ShellSide<'_>,
+    branch: &ShellSide<'_>,
+    bench_benchmarks: &Path,
+) -> Result<std::result::Result<(Option<ResourceStats>, Vec<BenchPeaks>, Vec<BenchPeaks>), String>>
+{
+    let Some(suite) = interleave::suite(bench, bench_benchmarks).await? else {
+        return Ok(Err(
+            "the runner has no interleaved form of it (supported: `tpch`, `tpch10`, \
+             `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, \
+             `clickbench_pushdown`, `clickbench_extended`)"
+                .into(),
+        ));
+    };
+    let script = branch.dir.join("benchmarks/interleave.py");
+    let base_dfbench = base.dir.join("target/release/dfbench");
+    let branch_dfbench = branch.dir.join("target/release/dfbench");
+    if let Some(reason) =
+        interleave::unsupported_reason(&script, &suite, &base_dfbench, &branch_dfbench).await
+    {
+        return Ok(Err(reason));
+    }
+
+    info!("** Running {bench} base and branch interleaved **");
+    for side in [base, branch] {
+        tokio::fs::create_dir_all(side.results_dir)
+            .await
+            .with_context(|| format!("creating results dir {}", side.results_dir.display()))?;
+    }
+    let base_file = base.results_dir.join(&suite.results_filename);
+    let branch_file = branch.results_dir.join(&suite.results_filename);
+    let spill_dir = interleave::spill_dir(bench);
+    let _ = tokio::fs::create_dir_all(&spill_dir).await;
+    let command = interleave::command(
+        &script,
+        options,
+        &suite,
+        &interleave::Side {
+            dfbench: &base_dfbench,
+            results_file: &base_file,
+            extra_env: base.extra_env,
+        },
+        &interleave::Side {
+            dfbench: &branch_dfbench,
+            results_file: &branch_file,
+            extra_env: branch.extra_env,
+        },
+        bench_benchmarks,
+        &spill_dir,
+    );
+    let base_before = pool_peak::snapshot_json_files(base.results_dir).await;
+    let branch_before = pool_peak::snapshot_json_files(branch.results_dir).await;
+    // DataFusion runs on a single worker, so this plan is the identity.
+    let plan = partition(&CommandHarness, command, Shard::default(), bench).await?;
+    let stats = execute(&CommandHarness, &plan)
+        .await
+        .with_context(|| format!("run {bench} (interleaved)"))?;
+    let _ = tokio::fs::remove_dir_all(&spill_dir).await;
+    let base_peaks = pool_peak::collect_new(base.results_dir, &base_before, bench).await;
+    let branch_peaks = pool_peak::collect_new(branch.results_dir, &branch_before, bench).await;
+    Ok(Ok((stats, base_peaks, branch_peaks)))
+}
+
 /// Run a single `bench.sh` benchmark on one side (base or branch).
 ///
 /// For TPC-H variants we bypass `bench.sh run` and invoke the prebuilt `dfbench`
@@ -667,7 +773,7 @@ fn spill_tmpdir_arg(spill_dir: &Path) -> String {
 
 /// Map a TPC-H bench name to (dfbench tpch args, results JSON filename).
 /// Returns `None` for non-TPC-H benchmarks.
-fn tpch_direct_args(bench: &str) -> Option<(Vec<String>, String)> {
+pub(crate) fn tpch_direct_args(bench: &str) -> Option<(Vec<String>, String)> {
     let (sf, in_mem) = match bench {
         "tpch" => ("1", false),
         "tpch10" => ("10", false),
@@ -861,8 +967,16 @@ async fn cache_data(bench: &str, bench_dir: &str) {
 fn format_resource_section(
     base_stats: &[(String, ResourceStats)],
     branch_stats: &[(String, ResourceStats)],
+    interleaved_stats: &[(String, ResourceStats)],
 ) -> String {
     let mut section = String::new();
+    for (bench, stats) in interleaved_stats {
+        section.push_str(&monitor::format_resource_comment(
+            &format!("{bench} \u{2014} base and branch (interleaved)"),
+            stats,
+        ));
+        section.push('\n');
+    }
     for (bench, stats) in base_stats {
         section.push_str(&monitor::format_resource_comment(
             &format!("{bench} \u{2014} base (merge-base)"),
@@ -897,6 +1011,7 @@ fn format_result_comment(
     comment_url: &str,
     comparison: &str,
     config_block: &str,
+    mode_section: &str,
     report: &str,
     resource_section: &str,
     pool_section: &str,
@@ -919,6 +1034,7 @@ fn format_result_comment(
          **Instance:** `{instance_type}` ({pod_resources})\n\n\
          {comparison}\n\n\
          {config_block}\
+         {mode_section}\
          <details><summary>CPU Details (lscpu)</summary>\n\n\
          ```\n\
          {lscpu}\n\
@@ -958,6 +1074,7 @@ mod tests {
             "https://example.com/comment",
             "Comparing my-branch (aaa) to bbb (merge-base) [diff](https://example.com/diff)",
             "<details><summary>Run configuration</summary>\n\n```yaml\nrun benchmark tpch\n```\n\n</details>\n\n",
+            "**Mode:** sequential\n\n",
             "test report\n",
             "resources\n",
             "",
@@ -986,6 +1103,7 @@ mod tests {
             "https://example.com/comment",
             "Comparing my-branch (aaa) to bbb (merge-base) [diff](https://example.com/diff)",
             "<details><summary>Run configuration</summary>\n\n```yaml\nrun benchmark tpch\nbaseline:\n  ref: \"v45.0.0\"\n```\n\n</details>\n\n",
+            "**Mode:** sequential\n\n",
             "test report\n",
             "resources\n",
             "",
@@ -1000,6 +1118,10 @@ mod tests {
         assert!(comment.contains("ref: \"v45.0.0\""));
         // Stated up front, before the results themselves.
         assert!(comment.find("Run configuration").unwrap() < comment.find("test report").unwrap());
+        // The mode follows the configuration, also ahead of the results.
+        let mode = comment.find("**Mode:** sequential").unwrap();
+        assert!(comment.find("Run configuration").unwrap() < mode);
+        assert!(mode < comment.find("test report").unwrap());
     }
 
     #[test]
@@ -1008,6 +1130,7 @@ mod tests {
             "https://example.com/comment",
             "Comparing my-branch (aaa) to bbb (merge-base) [diff](https://example.com/diff)",
             "",
+            "**Mode:** sequential\n\n",
             "test report\n",
             "resources\n",
             "pool peaks table\n",
