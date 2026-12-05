@@ -277,49 +277,30 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         info!("** Creating data if needed for {bench} **");
         cache_data(bench, &bench_dir_str).await;
 
-        info!("** Running {bench} baseline **");
-        let base_spill_dir = PathBuf::from(format!("/workspace/spill-base-{bench}"));
-        let _ = tokio::fs::create_dir_all(&base_spill_dir).await;
-        // The results file name doesn't follow the benchmark name, so bracket
-        // the run and attribute whatever JSON appears to this invocation.
-        let base_before = pool_peak::snapshot_json_files(&base_results_dir).await;
-        let base_stats = run_shell_side(
-            bench,
-            &base_dir,
-            &bench_benchmarks,
-            &base_results_name,
-            &base_spill_dir,
-            &baseline_extra_env,
-            config.shard,
-        )
-        .await
-        .with_context(|| format!("run {bench} (base)"))?;
-        let _ = tokio::fs::remove_dir_all(&base_spill_dir).await;
-        base_peaks.extend(pool_peak::collect_new(&base_results_dir, &base_before, bench).await);
-        if let Some(stats) = base_stats {
-            base_stats_list.push((bench.clone(), stats));
-        }
-
-        info!("** Running {bench} branch **");
-        let branch_spill_dir = PathBuf::from(format!("/workspace/spill-branch-{bench}"));
-        let _ = tokio::fs::create_dir_all(&branch_spill_dir).await;
-        let branch_before = pool_peak::snapshot_json_files(&branch_results_dir).await;
-        let branch_stats = run_shell_side(
-            bench,
-            &branch_dir,
-            &bench_benchmarks,
-            &bench_branch_name,
-            &branch_spill_dir,
-            &changed_extra_env,
-            config.shard,
-        )
-        .await
-        .with_context(|| format!("run {bench} (branch)"))?;
-        let _ = tokio::fs::remove_dir_all(&branch_spill_dir).await;
-        branch_peaks
-            .extend(pool_peak::collect_new(&branch_results_dir, &branch_before, bench).await);
-        if let Some(stats) = branch_stats {
-            branch_stats_list.push((bench.clone(), stats));
+        let base = ShellSide {
+            label: "base",
+            dir: &base_dir,
+            results_name: &base_results_name,
+            results_dir: &base_results_dir,
+            extra_env: &baseline_extra_env,
+        };
+        let branch = ShellSide {
+            label: "branch",
+            dir: &branch_dir,
+            results_name: &bench_branch_name,
+            results_dir: &branch_results_dir,
+            extra_env: &changed_extra_env,
+        };
+        for (side, stats_list, peaks) in [
+            (&base, &mut base_stats_list, &mut base_peaks),
+            (&branch, &mut branch_stats_list, &mut branch_peaks),
+        ] {
+            let (stats, new_peaks) =
+                run_shell_bench(bench, side, &bench_benchmarks, config.shard).await?;
+            peaks.extend(new_peaks);
+            if let Some(stats) = stats {
+                stats_list.push((bench.clone(), stats));
+            }
         }
     }
 
@@ -545,6 +526,48 @@ async fn run_criterion_side(
     let plan = Run::new(baseline_name, bench_filter, side_dir, extra_env);
     let plan = partition(&harness, plan, shard, bench).await?;
     execute(&harness, &plan).await
+}
+
+/// One side of a `bench.sh` / `dfbench` comparison.
+struct ShellSide<'a> {
+    /// `base` or `branch`, for logs, spill directories and error context.
+    label: &'a str,
+    /// The side's DataFusion checkout, which holds its `dfbench` build.
+    dir: &'a Path,
+    /// `RESULTS_NAME` for `bench.sh`: the side's directory under `results/`.
+    results_name: &'a str,
+    results_dir: &'a Path,
+    extra_env: &'a [String],
+}
+
+/// Run `bench` on one side with its own spill directory, and return the
+/// resource stats and the pool peaks of the results JSON the run wrote.
+async fn run_shell_bench(
+    bench: &str,
+    side: &ShellSide<'_>,
+    bench_benchmarks: &Path,
+    shard: Shard,
+) -> Result<(Option<ResourceStats>, Vec<BenchPeaks>)> {
+    info!("** Running {bench} {} **", side.label);
+    let spill_dir = PathBuf::from(format!("/workspace/spill-{}-{bench}", side.label));
+    let _ = tokio::fs::create_dir_all(&spill_dir).await;
+    // The results file name does not follow the benchmark name. So the runner
+    // brackets the run and attributes whatever JSON appears to this invocation.
+    let before = pool_peak::snapshot_json_files(side.results_dir).await;
+    let stats = run_shell_side(
+        bench,
+        side.dir,
+        bench_benchmarks,
+        side.results_name,
+        &spill_dir,
+        side.extra_env,
+        shard,
+    )
+    .await
+    .with_context(|| format!("run {bench} ({})", side.label))?;
+    let _ = tokio::fs::remove_dir_all(&spill_dir).await;
+    let peaks = pool_peak::collect_new(side.results_dir, &before, bench).await;
+    Ok((stats, peaks))
 }
 
 /// Run a single `bench.sh` benchmark on one side (base or branch).
