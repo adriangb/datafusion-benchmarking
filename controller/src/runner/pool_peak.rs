@@ -39,7 +39,7 @@
 //! The runner detects them by what the invocation produced, not by name: a
 //! requested benchmark that left no results JSON on a side is one. The missing
 //! file is the actual reason there is no data, and `bench.sh` can move a suite
-//! between `dfbench` and the SQL harness (`tpch` has both paths), so a list of
+//! between `benchmark_runner`, `dfbench` and the SQL harness, so a list of
 //! names would go stale. The only `bench.sh` suite that writes no results JSON
 //! and is not Criterion-based is `compile_profile`, which measures build time
 //! and has no queries to record peaks for.
@@ -274,7 +274,7 @@ pub fn format_pool_peak_section(
     let mut out = format!(
         "Peak `MemoryPool` reservation per query — what DataFusion's accounting \
          believes it reserved. Recorded only for benchmarks that write a results \
-         JSON (the `dfbench` suites, and the suites `bench.sh` runs through the \
+         JSON (the `benchmark_runner` and `dfbench` suites, and the suites `bench.sh` runs through the \
          Criterion SQL harness since {HARNESS_PR}), and only under a memory limit: \
          `DATAFUSION_RUNTIME_MEMORY_LIMIT`, or one the suite sets itself.\n\n\
          Base: `{base_label}` | Changed: `{changed_label}`\n\n"

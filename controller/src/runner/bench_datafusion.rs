@@ -8,9 +8,9 @@
 //!   crate (discovered via `cargo metadata`), it is run with
 //!   `cargo bench --bench <name> -- --save-baseline <side>`, enabling whatever
 //!   `required-features` that target declares.
-//! * Otherwise it is run through `bench.sh run <name>` (TPC-H variants take a
-//!   direct `dfbench` shortcut). `bench.sh` itself runs some suites through the
-//!   Criterion SQL harness (`wide_schema`, …) and others through `dfbench`.
+//! * Otherwise it is run through `bench.sh run <name>`. `bench.sh` itself runs
+//!   most suites through `benchmark_runner`, some through the Criterion SQL
+//!   harness (`wide_schema`, …) and the rest through `dfbench`.
 //!
 //! Comparison is then driven by the artifacts each run actually produced, not
 //! by the benchmark name: `results/<side>/*.json` is diffed with
@@ -103,19 +103,20 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     let is_criterion = |bench: &str| bench_targets.contains_key(bench);
     let any_shell = requested.iter().any(|b| !is_criterion(b));
 
-    // dfbench is only needed for the bench.sh / TPC-H path. Build it for both
-    // sides in parallel; skip entirely for Criterion-only runs.
+    // The bench.sh suites run `dfbench` or `benchmark_runner` through
+    // `cargo run --release`. Building both up front keeps their compile time
+    // out of the monitored benchmark run. Skip entirely for Criterion-only runs.
     let builds = if any_shell {
-        info!("=== Compiling dfbench for PR branch and merge-base in parallel ===");
+        info!("=== Compiling bench.sh binaries for PR branch and merge-base in parallel ===");
         let branch_build = shell::spawn_command(
             "cargo",
-            &["build", "--release", "--bin", "dfbench"],
+            &bench_bin_build_args(&branch_dir.join("benchmarks")),
             &branch_dir.join("benchmarks"),
             "/tmp/branch_build.log",
         );
         let base_build = shell::spawn_command(
             "cargo",
-            &["build", "--release", "--bin", "dfbench"],
+            &bench_bin_build_args(&base_dir.join("benchmarks")),
             &base_dir.join("benchmarks"),
             "/tmp/base_build.log",
         );
@@ -564,11 +565,11 @@ async fn run_criterion_side(
     execute(&harness, &plan).await
 }
 
-/// One side of a `bench.sh` / `dfbench` comparison.
+/// One side of a `bench.sh` comparison.
 struct ShellSide<'a> {
     /// `base` or `branch`, for logs, spill directories and error context.
     label: &'a str,
-    /// The side's DataFusion checkout, which holds its `dfbench` build.
+    /// The side's DataFusion checkout, which holds its prebuilt bench binaries.
     dir: &'a Path,
     /// `RESULTS_NAME` for `bench.sh`: the side's directory under `results/`.
     results_name: &'a str,
@@ -628,15 +629,17 @@ async fn run_interleaved(
         ));
     };
     let script = branch.dir.join("benchmarks/interleave.py");
-    let base_dfbench = base.dir.join("target/release/dfbench");
-    let branch_dfbench = branch.dir.join("target/release/dfbench");
-    if let Some(reason) =
-        interleave::unsupported_reason(&script, &suite, &base_dfbench, &branch_dfbench).await
-    {
-        return Ok(Err(reason));
-    }
+    let base_bin_dir = base.dir.join("target/release");
+    let branch_bin_dir = branch.dir.join("target/release");
+    let binary = match interleave::binary(&script, &suite, &base_bin_dir, &branch_bin_dir).await {
+        Ok(binary) => binary,
+        Err(reason) => return Ok(Err(reason)),
+    };
 
-    info!("** Running {bench} base and branch interleaved **");
+    info!(
+        "** Running {bench} base and branch interleaved with {} **",
+        binary.name()
+    );
     for side in [base, branch] {
         tokio::fs::create_dir_all(side.results_dir)
             .await
@@ -650,13 +653,14 @@ async fn run_interleaved(
         &script,
         options,
         &suite,
+        binary,
         &interleave::Side {
-            dfbench: &base_dfbench,
+            bin_dir: &base_bin_dir,
             results_file: &base_file,
             extra_env: base.extra_env,
         },
         &interleave::Side {
-            dfbench: &branch_dfbench,
+            bin_dir: &branch_bin_dir,
             results_file: &branch_file,
             extra_env: branch.extra_env,
         },
@@ -677,16 +681,6 @@ async fn run_interleaved(
 }
 
 /// Run a single `bench.sh` benchmark on one side (base or branch).
-///
-/// For TPC-H variants we bypass `bench.sh run` and invoke the prebuilt `dfbench`
-/// binary directly. Upstream PR apache/datafusion#21707 ported `bench.sh`'s
-/// `run_tpch` to a Criterion-based SQL harness whose data paths are relative
-/// to `${DATAFUSION_DIR}/benchmarks` and whose timings live under
-/// `target/criterion/`, neither of which fits this controller's layout (data
-/// is in `bench_dir/benchmarks/data`, comparisons read JSON from
-/// `bench_dir/benchmarks/results/`). The `dfbench tpch` subcommand still
-/// exists upstream, so we call it directly with the same args the old
-/// `run_tpch` used. Other benchmarks continue through `bench.sh`.
 async fn run_shell_side(
     bench: &str,
     side_dir: &Path,
@@ -696,30 +690,17 @@ async fn run_shell_side(
     extra_env: &[String],
     shard: Shard,
 ) -> Result<Option<ResourceStats>> {
-    let command = if let Some((tpch_args, results_filename)) = tpch_direct_args(bench) {
-        tpch_command(
-            side_dir,
-            bench_benchmarks,
-            results_name,
-            spill_dir,
-            extra_env,
-            tpch_args,
-            results_filename,
-        )
-        .await?
-    } else {
-        let mut args = shell_side_env_args(side_dir, results_name, spill_dir, extra_env);
-        args.extend([
-            "./bench.sh".to_string(),
-            "run".to_string(),
-            bench.to_string(),
-        ]);
-        CommandRun {
-            program: "env".into(),
-            args,
-            cwd: bench_benchmarks.into(),
-            spill_dir: Some(spill_dir.into()),
-        }
+    let mut args = shell_side_env_args(side_dir, results_name, spill_dir, extra_env);
+    args.extend([
+        "./bench.sh".to_string(),
+        "run".to_string(),
+        bench.to_string(),
+    ]);
+    let command = CommandRun {
+        program: "env".into(),
+        args,
+        cwd: bench_benchmarks.into(),
+        spill_dir: Some(spill_dir.into()),
     };
     let plan = partition(&CommandHarness, command, shard, bench).await?;
     execute(&CommandHarness, &plan).await
@@ -739,7 +720,7 @@ fn shell_side_env_args(
         format!("RESULTS_NAME={results_name}"),
         // Suites that bench.sh runs through the Criterion SQL harness read
         // SQL_CARGO_COMMAND; setting it unconditionally is harmless for the
-        // dfbench-based suites (which never read it) and saves a named
+        // dfbench and benchmark_runner suites (which never read it) and saves a named
         // baseline per side for the ones that do, so we can critcmp them.
         format!("SQL_CARGO_COMMAND=cargo bench --bench sql -- --save-baseline {results_name}"),
     ];
@@ -771,86 +752,21 @@ fn spill_tmpdir_arg(spill_dir: &Path) -> String {
     format!("TMPDIR={}", spill_dir.display())
 }
 
-/// Map a TPC-H bench name to (dfbench tpch args, results JSON filename).
-/// Returns `None` for non-TPC-H benchmarks.
-pub(crate) fn tpch_direct_args(bench: &str) -> Option<(Vec<String>, String)> {
-    let (sf, in_mem) = match bench {
-        "tpch" => ("1", false),
-        "tpch10" => ("10", false),
-        "tpch_mem" => ("1", true),
-        "tpch_mem10" => ("10", true),
-        _ => return None,
-    };
-    let mut args: Vec<String> = vec![
-        "tpch".into(),
-        "--iterations".into(),
-        "5".into(),
-        "--scale-factor".into(),
-        sf.into(),
-        "--format".into(),
-        "parquet".into(),
-        "--prefer_hash_join".into(),
-        "true".into(),
-    ];
-    if in_mem {
-        args.push("-m".into());
+/// The binaries `bench.sh` runs, in the order the runner builds them.
+const BENCH_BINS: [&str; 2] = ["dfbench", "benchmark_runner"];
+
+/// `cargo build` args for every [`BENCH_BINS`] entry that `benchmarks_dir`
+/// has a source file for. An old merge-base lacks `benchmark_runner`, and
+/// upstream plans to delete `dfbench`, so naming a missing bin would fail the
+/// whole build. With neither bin present, the args build the default targets.
+fn bench_bin_build_args(benchmarks_dir: &Path) -> Vec<&'static str> {
+    let mut args = vec!["build", "--release"];
+    for bin in BENCH_BINS {
+        if benchmarks_dir.join(format!("src/bin/{bin}.rs")).exists() {
+            args.extend(["--bin", bin]);
+        }
     }
-    let results_filename = if in_mem {
-        format!("tpch_mem_sf{sf}.json")
-    } else {
-        format!("tpch_sf{sf}.json")
-    };
-    Some((args, results_filename))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn tpch_command(
-    side_dir: &Path,
-    bench_benchmarks: &Path,
-    results_name: &str,
-    spill_dir: &Path,
-    extra_env: &[String],
-    tpch_args: Vec<String>,
-    results_filename: String,
-) -> Result<CommandRun> {
-    let dfbench = side_dir.join("target/release/dfbench");
-    if !dfbench.exists() {
-        anyhow::bail!("dfbench binary not found at {}", dfbench.display());
-    }
-
-    // bench.sh writes results under SCRIPT_DIR/results/<RESULTS_NAME>; mimic that.
-    let results_dir = bench_benchmarks.join("results").join(results_name);
-    tokio::fs::create_dir_all(&results_dir)
-        .await
-        .with_context(|| format!("creating results dir {}", results_dir.display()))?;
-    let results_file = results_dir.join(&results_filename);
-
-    // Data lives in bench_benchmarks/data/tpch_sf<SF> (created by `bench.sh data tpch`).
-    // Locate the right data dir from the args we built (--scale-factor SF).
-    let sf = tpch_args
-        .iter()
-        .skip_while(|a| a.as_str() != "--scale-factor")
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("missing --scale-factor in tpch args"))?;
-    let data_path = bench_benchmarks.join(format!("data/tpch_sf{sf}"));
-
-    let mut env_args: Vec<String> = extra_env.to_vec();
-    env_args.push(spill_tmpdir_arg(spill_dir));
-    env_args.push(dfbench.to_string_lossy().into_owned());
-    env_args.extend(tpch_args);
-    env_args.extend([
-        "--path".to_string(),
-        data_path.to_string_lossy().into_owned(),
-        "-o".to_string(),
-        results_file.to_string_lossy().into_owned(),
-    ]);
-
-    Ok(CommandRun {
-        program: "env".into(),
-        args: env_args,
-        cwd: bench_benchmarks.into(),
-        spill_dir: Some(spill_dir.into()),
-    })
+    args
 }
 
 /// Datasets a Criterion bench target needs generated before it can run.
@@ -1319,28 +1235,29 @@ mod tests {
     }
 
     #[test]
-    fn tpch_direct_args_maps_variants() {
-        let (args, results) = tpch_direct_args("tpch").unwrap();
-        assert!(args.contains(&"--scale-factor".to_string()));
-        assert!(args.contains(&"1".to_string()));
-        assert!(!args.contains(&"-m".to_string()));
-        assert_eq!(results, "tpch_sf1.json");
+    fn bench_bin_build_args_skips_missing_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bench_bin_build_args(dir.path()), ["build", "--release"]);
 
-        let (args, results) = tpch_direct_args("tpch10").unwrap();
-        assert!(args.contains(&"10".to_string()));
-        assert!(!args.contains(&"-m".to_string()));
-        assert_eq!(results, "tpch_sf10.json");
+        let bin_dir = dir.path().join("src/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("benchmark_runner.rs"), "").unwrap();
+        assert_eq!(
+            bench_bin_build_args(dir.path()),
+            ["build", "--release", "--bin", "benchmark_runner"]
+        );
 
-        let (args, results) = tpch_direct_args("tpch_mem").unwrap();
-        assert!(args.contains(&"-m".to_string()));
-        assert_eq!(results, "tpch_mem_sf1.json");
-
-        let (args, results) = tpch_direct_args("tpch_mem10").unwrap();
-        assert!(args.contains(&"-m".to_string()));
-        assert!(args.contains(&"10".to_string()));
-        assert_eq!(results, "tpch_mem_sf10.json");
-
-        assert!(tpch_direct_args("clickbench_1").is_none());
-        assert!(tpch_direct_args("topk_tpch").is_none());
+        std::fs::write(bin_dir.join("dfbench.rs"), "").unwrap();
+        assert_eq!(
+            bench_bin_build_args(dir.path()),
+            [
+                "build",
+                "--release",
+                "--bin",
+                "dfbench",
+                "--bin",
+                "benchmark_runner"
+            ]
+        );
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! The default run measures every iteration of the base, then every iteration
 //! of the branch. A slow period on the node then lands on one side only. In
-//! interleave mode the runner starts a fresh base and branch `dfbench` process
-//! per query, and `interleave.py` alternates single iterations between them in
+//! interleave mode the runner starts a fresh base and branch process per
+//! query, and `interleave.py` alternates single iterations between them in
 //! ABBA order through `--lockstep-in` / `--lockstep-out`. Each side still
 //! writes its usual `-o` JSON, so `bench.sh compare` reads the result as usual.
 //!
@@ -15,15 +15,15 @@
 //! | `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: minimum pairs per query |
 //! | `INTERLEAVE_MAX_TIME` | unset | `--max-time`: seconds per query, both sides |
 //!
-//! Interleave mode needs `interleave.py` in the branch checkout and a `dfbench`
-//! on both sides that accepts `--lockstep-in`. It covers only the [`suite`]s
-//! below. Any other benchmark, or a checkout without that support, runs
+//! Interleave mode needs `interleave.py` in the branch checkout and a binary
+//! that accepts `--lockstep-in` on both sides: `benchmark_runner` if both have
+//! one, else `dfbench` (see [`binary`]). It covers only the [`suite`]s below. Any other benchmark, or a checkout without that support, runs
 //! sequentially, and the result comment says so for each benchmark.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 use crate::runner::execution::CommandRun;
 use crate::runner::shell;
@@ -34,7 +34,7 @@ pub const MAX_TIME_VAR: &str = "INTERLEAVE_MAX_TIME";
 
 const DEFAULT_ITERATIONS: u32 = 10;
 
-/// How the runner measures the two sides of a `dfbench` benchmark.
+/// How the runner measures the two sides of a `bench.sh` benchmark.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BenchMode {
     Sequential,
@@ -81,84 +81,188 @@ pub fn bench_mode(shared_env: &HashMap<String, String>) -> Result<BenchMode> {
     }
 }
 
-/// A `dfbench` invocation that `interleave.py` can drive. It runs every query
-/// of the benchmark in one baseline and one branch process.
+/// A benchmark that `interleave.py` can drive. It runs every query of the
+/// benchmark in one baseline and one branch process, of either [`Binary`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Suite {
-    /// The `dfbench` subcommand and its arguments, without `-o`.
-    pub args: Vec<String>,
+    /// The `benchmark_runner` invocation.
+    pub runner: Invocation,
+    /// The `dfbench` invocation, for checkouts whose `benchmark_runner` cannot
+    /// interleave.
+    pub dfbench: Invocation,
     /// The file name `bench.sh` gives this benchmark under `results/<side>/`.
+    /// Both binaries share it.
     pub results_filename: String,
+}
+
+/// One binary's arguments for a [`Suite`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    /// `KEY=VALUE` settings that `bench.sh` sets for this suite.
+    pub env: Vec<String>,
+    /// The suite or subcommand name and its arguments, without `-o`.
+    pub args: Vec<String>,
+}
+
+/// The binary that runs both sides of an interleaved benchmark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Binary {
+    BenchmarkRunner,
+    Dfbench,
+}
+
+impl Binary {
+    pub fn name(self) -> &'static str {
+        match self {
+            Binary::BenchmarkRunner => "benchmark_runner",
+            Binary::Dfbench => "dfbench",
+        }
+    }
+
+    fn invocation(self, suite: &Suite) -> &Invocation {
+        match self {
+            Binary::BenchmarkRunner => &suite.runner,
+            Binary::Dfbench => &suite.dfbench,
+        }
+    }
 }
 
 /// The interleavable form of `bench`, or `None` if the runner has none.
 ///
-/// The arguments match what `bench.sh` (or the runner's direct TPC-H path)
-/// passes for a sequential run, so both modes measure the same thing.
-/// `--iterations` is left out: in lockstep mode the orchestrator decides
-/// every iteration.
+/// The `benchmark_runner` arguments match what `bench.sh` passes for a
+/// sequential run, so both modes measure the same thing. The `dfbench`
+/// arguments match what `bench.sh` passed before it moved to
+/// `benchmark_runner`. `--iterations` is left out: in lockstep mode the
+/// orchestrator decides every iteration.
 pub async fn suite(bench: &str, bench_benchmarks: &Path) -> Result<Option<Suite>> {
-    if let Some((tpch_args, results_filename)) = super::bench_datafusion::tpch_direct_args(bench) {
-        let sf = flag_value(&tpch_args, "--scale-factor").context("tpch args lack a scale")?;
-        let mut args = without_flag(tpch_args.clone(), "--iterations");
-        args.extend([
-            "--path".into(),
-            path_arg(&bench_benchmarks.join(format!("data/tpch_sf{sf}"))),
+    let data_dir = bench_benchmarks.join("data");
+    if let Some((sf, in_mem)) = tpch_layout(bench) {
+        let format = if in_mem { "mem" } else { "parquet" };
+        let runner = Invocation {
+            env: vec![],
+            args: words(&["tpch", "--format", format, "--scale-factor", sf])
+                .into_iter()
+                .chain(["--path".into(), path_arg(&data_dir)])
+                .collect(),
+        };
+        let mut dfbench_args = words(&[
+            "tpch",
+            "--scale-factor",
+            sf,
+            "--format",
+            "parquet",
+            "--prefer_hash_join",
+            "true",
         ]);
+        if in_mem {
+            dfbench_args.push("-m".into());
+        }
+        dfbench_args.extend([
+            "--path".into(),
+            path_arg(&data_dir.join(format!("tpch_sf{sf}"))),
+        ]);
+        let prefix = if in_mem { "tpch_mem" } else { "tpch" };
         return Ok(Some(Suite {
-            args,
-            results_filename,
+            runner,
+            dfbench: Invocation {
+                env: vec![],
+                args: dfbench_args,
+            },
+            results_filename: format!("{prefix}_sf{sf}.json"),
         }));
     }
-    let Some((data, queries_dir, pushdown)) = clickbench_layout(bench) else {
+    let Some(layout) = clickbench_layout(bench) else {
         return Ok(None);
     };
-    let queries_path = bench_benchmarks.join(queries_dir);
-    let mut args = vec!["clickbench".to_string()];
-    if pushdown {
-        args.push("--pushdown".into());
+    let runner_env = if layout.pushdown {
+        vec![
+            "DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true".to_string(),
+            "DATAFUSION_EXECUTION_PARQUET_REORDER_FILTERS=true".to_string(),
+        ]
+    } else {
+        vec![]
+    };
+    let runner = Invocation {
+        env: runner_env,
+        args: words(&[layout.runner_suite, "--partitioning", layout.partitioning])
+            .into_iter()
+            .chain(["--path".into(), path_arg(&data_dir)])
+            .collect(),
+    };
+    let mut dfbench_args = vec!["clickbench".to_string()];
+    if layout.pushdown {
+        dfbench_args.push("--pushdown".into());
     }
-    args.extend([
+    dfbench_args.extend([
         "--path".into(),
-        path_arg(&bench_benchmarks.join("data").join(data)),
+        path_arg(&data_dir.join(layout.data)),
         "--queries-path".into(),
-        path_arg(&queries_path),
+        path_arg(&bench_benchmarks.join(layout.queries_dir)),
     ]);
     Ok(Some(Suite {
-        args,
+        runner,
+        dfbench: Invocation {
+            env: vec![],
+            args: dfbench_args,
+        },
         results_filename: format!("{bench}.json"),
     }))
 }
 
-/// (data path under `data/`, queries dir, `--pushdown`) as `bench.sh` uses them.
-fn clickbench_layout(bench: &str) -> Option<(&'static str, &'static str, bool)> {
+fn words(items: &[&str]) -> Vec<String> {
+    items.iter().map(|w| w.to_string()).collect()
+}
+
+/// (scale factor, in memory) of a TPC-H benchmark.
+fn tpch_layout(bench: &str) -> Option<(&'static str, bool)> {
     Some(match bench {
-        "clickbench_1" => ("hits.parquet", "queries/clickbench/queries", false),
-        "clickbench_partitioned" => ("hits_partitioned", "queries/clickbench/queries", false),
-        "clickbench_pushdown" => ("hits_partitioned", "queries/clickbench/queries", true),
-        "clickbench_extended" => ("hits.parquet", "queries/clickbench/extended", false),
+        "tpch" => ("1", false),
+        "tpch10" => ("10", false),
+        "tpch_mem" => ("1", true),
+        "tpch_mem10" => ("10", true),
         _ => return None,
     })
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    let i = args.iter().position(|a| a == flag)?;
-    args.get(i + 1).map(String::as_str)
+/// How `bench.sh` runs a ClickBench variant.
+struct ClickbenchLayout {
+    /// `benchmark_runner` suite name.
+    runner_suite: &'static str,
+    /// `benchmark_runner --partitioning` value.
+    partitioning: &'static str,
+    /// `dfbench --path` under `data/`.
+    data: &'static str,
+    /// `dfbench --queries-path` under `benchmarks/`.
+    queries_dir: &'static str,
+    /// Parquet filter pushdown on.
+    pushdown: bool,
 }
 
-fn without_flag(args: Vec<String>, flag: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut skip_value = false;
-    for arg in args {
-        if skip_value {
-            skip_value = false;
-        } else if arg == flag {
-            skip_value = true;
-        } else {
-            out.push(arg);
-        }
-    }
-    out
+fn clickbench_layout(bench: &str) -> Option<ClickbenchLayout> {
+    let (runner_suite, partitioning, pushdown) = match bench {
+        "clickbench_1" => ("clickbench", "single", false),
+        "clickbench_partitioned" => ("clickbench", "partitioned", false),
+        "clickbench_pushdown" => ("clickbench", "partitioned", true),
+        "clickbench_extended" => ("clickbench_extended", "single", false),
+        _ => return None,
+    };
+    let data = if partitioning == "single" {
+        "hits.parquet"
+    } else {
+        "hits_partitioned"
+    };
+    let queries_dir = if runner_suite == "clickbench_extended" {
+        "queries/clickbench/extended"
+    } else {
+        "queries/clickbench/queries"
+    };
+    Some(ClickbenchLayout {
+        runner_suite,
+        partitioning,
+        data,
+        queries_dir,
+        pushdown,
+    })
 }
 
 fn path_arg(path: &Path) -> String {
@@ -167,40 +271,60 @@ fn path_arg(path: &Path) -> String {
 
 /// One side of an interleaved run.
 pub struct Side<'a> {
-    pub dfbench: &'a Path,
+    /// The directory that holds the side's prebuilt binaries
+    /// (`target/release`).
+    pub bin_dir: &'a Path,
     pub results_file: &'a Path,
     pub extra_env: &'a [String],
 }
 
-/// Why `bench` cannot interleave on this run, or `None` if it can.
+/// The binary that interleaves `suite` on this run, or why none can.
 ///
-/// `dfbench <subcommand> --help` is the probe because a `dfbench` that
-/// predates lockstep support rejects `--lockstep-in` only once a query starts.
-pub async fn unsupported_reason(
+/// The runner prefers `benchmark_runner`, which `bench.sh` uses, and falls
+/// back to `dfbench` for checkouts that predate lockstep support in
+/// `benchmark_runner`. Both sides must use the same binary. `--help` is the
+/// probe because a binary without lockstep support rejects `--lockstep-in`
+/// only once a query starts.
+pub async fn binary(
     script: &Path,
     suite: &Suite,
-    base: &Path,
-    branch: &Path,
-) -> Option<String> {
+    base_bin_dir: &Path,
+    branch_bin_dir: &Path,
+) -> std::result::Result<Binary, String> {
     if !script.exists() {
-        return Some("the branch has no `benchmarks/interleave.py`".into());
+        return Err("the branch has no `benchmarks/interleave.py`".into());
     }
-    for (side, dfbench) in [("base", base), ("branch", branch)] {
-        let help = shell::run_command(
-            &path_arg(dfbench),
-            &[suite.args[0].as_str(), "--help"],
-            Path::new("/"),
-        )
-        .await
-        .unwrap_or_default();
-        if !help.contains("--lockstep-in") {
-            return Some(format!(
-                "the {side} `dfbench {}` does not support `--lockstep-in`",
-                suite.args[0]
-            ));
+    let mut reasons = Vec::new();
+    for binary in [Binary::BenchmarkRunner, Binary::Dfbench] {
+        let mut supported = true;
+        for (side, dir) in [("base", base_bin_dir), ("branch", branch_bin_dir)] {
+            if !supports_lockstep(binary, suite, dir).await {
+                reasons.push(format!("the {side} `{}` does not", binary.name()));
+                supported = false;
+                break;
+            }
+        }
+        if supported {
+            return Ok(binary);
         }
     }
-    None
+    Err(format!("{} support `--lockstep-in`", reasons.join(" and ")))
+}
+
+async fn supports_lockstep(binary: Binary, suite: &Suite, bin_dir: &Path) -> bool {
+    let bin = bin_dir.join(binary.name());
+    if !bin.exists() {
+        return false;
+    }
+    // `dfbench` lists the flag under each subcommand. `benchmark_runner`
+    // lists it at the top level.
+    let help_args: Vec<&str> = match binary {
+        Binary::Dfbench => vec![suite.dfbench.args[0].as_str(), "--help"],
+        Binary::BenchmarkRunner => vec!["--help"],
+    };
+    shell::run_command(&path_arg(&bin), &help_args, Path::new("/"))
+        .await
+        .is_ok_and(|help| help.contains("--lockstep-in"))
 }
 
 /// The `python3 interleave.py ...` command for `suite`.
@@ -208,10 +332,12 @@ pub async fn unsupported_reason(
 /// Each side's command is a string that `interleave.py` splits with `shlex`.
 /// It starts with `env`, so the per-side env vars and `TMPDIR` reach only that
 /// side's process.
+#[allow(clippy::too_many_arguments)]
 pub fn command(
     script: &Path,
     options: &InterleaveOptions,
     suite: &Suite,
+    binary: Binary,
     base: &Side<'_>,
     branch: &Side<'_>,
     cwd: &Path,
@@ -227,9 +353,9 @@ pub fn command(
     }
     args.extend([
         "--baseline".into(),
-        side_command(suite, base, spill_dir),
+        side_command(suite, binary, base, spill_dir),
         "--branch".into(),
-        side_command(suite, branch, spill_dir),
+        side_command(suite, binary, branch, spill_dir),
     ]);
     CommandRun {
         program: "python3".into(),
@@ -239,14 +365,17 @@ pub fn command(
     }
 }
 
-fn side_command(suite: &Suite, side: &Side<'_>, spill_dir: &Path) -> String {
+fn side_command(suite: &Suite, binary: Binary, side: &Side<'_>, spill_dir: &Path) -> String {
+    let invocation = binary.invocation(suite);
     let mut words = vec!["env".to_string()];
     words.extend(side.extra_env.iter().cloned());
+    // After `extra_env`, like `bench.sh`, which sets them inline for the suite.
+    words.extend(invocation.env.iter().cloned());
     // After `extra_env`, so a trigger cannot move the spill files away from
     // the directory the monitor samples.
     words.push(format!("TMPDIR={}", spill_dir.display()));
-    words.push(path_arg(side.dfbench));
-    words.extend(suite.args.iter().cloned());
+    words.push(path_arg(&side.bin_dir.join(binary.name())));
+    words.extend(invocation.args.iter().cloned());
     words.extend(["-o".into(), path_arg(side.results_file)]);
     words
         .iter()
@@ -374,10 +503,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tpch_suite_matches_the_direct_run_without_iterations() {
-        let suite = suite("tpch10", Path::new("/b")).await.unwrap().unwrap();
+    async fn tpch_suite_matches_bench_sh_without_iterations() {
+        let suite = suite_or_panic("tpch10").await;
         assert_eq!(
-            suite.args,
+            suite.runner,
+            Invocation {
+                env: vec![],
+                args: words(&[
+                    "tpch",
+                    "--format",
+                    "parquet",
+                    "--scale-factor",
+                    "10",
+                    "--path",
+                    "/b/data"
+                ]),
+            }
+        );
+        assert_eq!(
+            suite.dfbench.args,
             [
                 "tpch",
                 "--scale-factor",
@@ -393,7 +537,8 @@ mod tests {
         assert_eq!(suite.results_filename, "tpch_sf10.json");
 
         let mem = suite_or_panic("tpch_mem").await;
-        assert!(mem.args.contains(&"-m".to_string()));
+        assert_eq!(mem.runner.args[..3], ["tpch", "--format", "mem"]);
+        assert!(mem.dfbench.args.contains(&"-m".to_string()));
         assert_eq!(mem.results_filename, "tpch_mem_sf1.json");
     }
 
@@ -403,77 +548,168 @@ mod tests {
 
     #[tokio::test]
     async fn clickbench_suites_follow_bench_sh() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().display().to_string();
-
-        let s = suite("clickbench_partitioned", dir.path())
-            .await
-            .unwrap()
-            .unwrap();
+        let s = suite_or_panic("clickbench_partitioned").await;
         assert_eq!(
-            s.args,
+            s.runner.args,
             [
-                "clickbench".to_string(),
-                "--path".into(),
-                format!("{root}/data/hits_partitioned"),
-                "--queries-path".into(),
-                format!("{root}/queries/clickbench/queries"),
+                "clickbench",
+                "--partitioning",
+                "partitioned",
+                "--path",
+                "/b/data"
+            ]
+        );
+        assert!(s.runner.env.is_empty());
+        assert_eq!(
+            s.dfbench.args,
+            [
+                "clickbench",
+                "--path",
+                "/b/data/hits_partitioned",
+                "--queries-path",
+                "/b/queries/clickbench/queries",
             ]
         );
         assert_eq!(s.results_filename, "clickbench_partitioned.json");
 
-        let s = suite("clickbench_pushdown", dir.path())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.args[1], "--pushdown");
-        assert_eq!(s.args[3], format!("{root}/data/hits_partitioned"));
+        let s = suite_or_panic("clickbench_pushdown").await;
+        assert_eq!(s.runner.args[2], "partitioned");
+        assert_eq!(
+            s.runner.env,
+            [
+                "DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true",
+                "DATAFUSION_EXECUTION_PARQUET_REORDER_FILTERS=true"
+            ]
+        );
+        assert_eq!(s.dfbench.args[1], "--pushdown");
+        assert_eq!(s.dfbench.args[3], "/b/data/hits_partitioned");
 
-        let s = suite("clickbench_extended", dir.path())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.args[2], format!("{root}/data/hits.parquet"));
+        let s = suite_or_panic("clickbench_extended").await;
+        assert_eq!(
+            s.runner.args[..3],
+            ["clickbench_extended", "--partitioning", "single"]
+        );
+        assert_eq!(s.dfbench.args[2], "/b/data/hits.parquet");
+        assert_eq!(s.dfbench.args[4], "/b/queries/clickbench/extended");
 
-        let s = suite("clickbench_1", dir.path()).await.unwrap().unwrap();
-        assert_eq!(s.args[2], format!("{root}/data/hits.parquet"));
+        let s = suite_or_panic("clickbench_1").await;
+        assert_eq!(
+            s.runner.args[..3],
+            ["clickbench", "--partitioning", "single"]
+        );
+        assert_eq!(s.dfbench.args[2], "/b/data/hits.parquet");
         assert_eq!(s.results_filename, "clickbench_1.json");
 
-        assert!(suite("tpcds", dir.path()).await.unwrap().is_none());
-        assert!(suite("sort_pushdown", dir.path()).await.unwrap().is_none());
+        assert!(suite("tpcds", Path::new("/b")).await.unwrap().is_none());
+        assert!(suite("sort_pushdown", Path::new("/b"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Write an executable `name` in `dir` whose output is `help`.
+    fn fake_bin(dir: &Path, name: &str, help: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_prefers_benchmark_runner_and_falls_back_to_dfbench() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("interleave.py");
+        let base = dir.path().join("base");
+        let branch = dir.path().join("branch");
+        let suite = suite_or_panic("tpch").await;
+
+        assert_eq!(
+            binary(&script, &suite, &base, &branch).await,
+            Err("the branch has no `benchmarks/interleave.py`".into())
+        );
+        std::fs::write(&script, "").unwrap();
+
+        assert_eq!(
+            binary(&script, &suite, &base, &branch).await,
+            Err(
+                "the base `benchmark_runner` does not and the base `dfbench` does not \
+                 support `--lockstep-in`"
+                    .into()
+            )
+        );
+
+        for side in [&base, &branch] {
+            fake_bin(side, "dfbench", "--lockstep-in <FILE>");
+            fake_bin(side, "benchmark_runner", "--iterations <N>");
+        }
+        assert_eq!(
+            binary(&script, &suite, &base, &branch).await,
+            Ok(Binary::Dfbench)
+        );
+
+        // Only the branch runner has lockstep support: both sides must match.
+        fake_bin(&branch, "benchmark_runner", "--lockstep-in <FILE>");
+        assert_eq!(
+            binary(&script, &suite, &base, &branch).await,
+            Ok(Binary::Dfbench)
+        );
+
+        fake_bin(&base, "benchmark_runner", "--lockstep-in <FILE>");
+        std::fs::remove_file(base.join("dfbench")).unwrap();
+        assert_eq!(
+            binary(&script, &suite, &base, &branch).await,
+            Ok(Binary::BenchmarkRunner)
+        );
     }
 
     #[test]
     fn command_passes_each_side_its_env_and_output() {
         let suite = Suite {
-            args: vec!["tpch".into(), "--path".into(), "/b/data/tpch_sf1".into()],
+            runner: Invocation {
+                env: vec!["SUITE_SETTING=on".into()],
+                args: words(&["tpch", "--path", "/b/data"]),
+            },
+            dfbench: Invocation {
+                env: vec![],
+                args: words(&["tpch", "--path", "/b/data/tpch_sf1"]),
+            },
             results_filename: "tpch_sf1.json".into(),
         };
         let base_env = vec!["DATAFUSION_RUNTIME_MEMORY_LIMIT=1G".to_string()];
         let branch_env = vec!["RUST_LOG=a b".to_string()];
-        let run = command(
-            Path::new("/br/benchmarks/interleave.py"),
-            &InterleaveOptions {
-                iterations: 6,
-                max_time: Some(30.0),
-            },
-            &suite,
-            &Side {
-                dfbench: Path::new("/base/target/release/dfbench"),
-                results_file: Path::new("/b/results/HEAD/tpch_sf1.json"),
-                extra_env: &base_env,
-            },
-            &Side {
-                dfbench: Path::new("/br/target/release/dfbench"),
-                results_file: Path::new("/b/results/my-branch/tpch_sf1.json"),
-                extra_env: &branch_env,
-            },
-            Path::new("/b"),
-            Path::new("/spill"),
-        );
-        assert_eq!(run.program, "python3");
+        let base = Side {
+            bin_dir: Path::new("/base/target/release"),
+            results_file: Path::new("/b/results/HEAD/tpch_sf1.json"),
+            extra_env: &base_env,
+        };
+        let branch = Side {
+            bin_dir: Path::new("/br/target/release"),
+            results_file: Path::new("/b/results/my-branch/tpch_sf1.json"),
+            extra_env: &branch_env,
+        };
+        let options = InterleaveOptions {
+            iterations: 6,
+            max_time: Some(30.0),
+        };
+        let script = Path::new("/br/benchmarks/interleave.py");
+        let run = |binary| {
+            command(
+                script,
+                &options,
+                &suite,
+                binary,
+                &base,
+                &branch,
+                Path::new("/b"),
+                Path::new("/spill"),
+            )
+        };
+
+        let dfbench = run(Binary::Dfbench);
+        assert_eq!(dfbench.program, "python3");
         assert_eq!(
-            run.args,
+            dfbench.args,
             [
                 "/br/benchmarks/interleave.py",
                 "--iterations",
@@ -489,8 +725,23 @@ mod tests {
                  --path /b/data/tpch_sf1 -o /b/results/my-branch/tpch_sf1.json",
             ]
         );
-        assert_eq!(run.cwd, Path::new("/b"));
-        assert_eq!(run.spill_dir.as_deref(), Some(Path::new("/spill")));
+        assert_eq!(dfbench.cwd, Path::new("/b"));
+        assert_eq!(dfbench.spill_dir.as_deref(), Some(Path::new("/spill")));
+
+        let runner = run(Binary::BenchmarkRunner);
+        assert_eq!(
+            runner.args[5..],
+            [
+                "--baseline",
+                "env DATAFUSION_RUNTIME_MEMORY_LIMIT=1G SUITE_SETTING=on TMPDIR=/spill \
+                 /base/target/release/benchmark_runner tpch --path /b/data \
+                 -o /b/results/HEAD/tpch_sf1.json",
+                "--branch",
+                "env 'RUST_LOG=a b' SUITE_SETTING=on TMPDIR=/spill \
+                 /br/target/release/benchmark_runner tpch --path /b/data \
+                 -o /b/results/my-branch/tpch_sf1.json",
+            ]
+        );
     }
 
     #[test]
