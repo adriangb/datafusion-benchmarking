@@ -103,19 +103,20 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     let is_criterion = |bench: &str| bench_targets.contains_key(bench);
     let any_shell = requested.iter().any(|b| !is_criterion(b));
 
-    // dfbench is only needed for the bench.sh / TPC-H path. Build it for both
-    // sides in parallel; skip entirely for Criterion-only runs.
+    // The bench.sh suites run `dfbench` or `benchmark_runner` through
+    // `cargo run --release`. Building both up front keeps their compile time
+    // out of the monitored benchmark run. Skip entirely for Criterion-only runs.
     let builds = if any_shell {
-        info!("=== Compiling dfbench for PR branch and merge-base in parallel ===");
+        info!("=== Compiling bench.sh binaries for PR branch and merge-base in parallel ===");
         let branch_build = shell::spawn_command(
             "cargo",
-            &["build", "--release", "--bin", "dfbench"],
+            &bench_bin_build_args(&branch_dir.join("benchmarks")),
             &branch_dir.join("benchmarks"),
             "/tmp/branch_build.log",
         );
         let base_build = shell::spawn_command(
             "cargo",
-            &["build", "--release", "--bin", "dfbench"],
+            &bench_bin_build_args(&base_dir.join("benchmarks")),
             &base_dir.join("benchmarks"),
             "/tmp/base_build.log",
         );
@@ -853,6 +854,23 @@ async fn tpch_command(
     })
 }
 
+/// The binaries `bench.sh` runs, in the order the runner builds them.
+const BENCH_BINS: [&str; 2] = ["dfbench", "benchmark_runner"];
+
+/// `cargo build` args for every [`BENCH_BINS`] entry that `benchmarks_dir`
+/// has a source file for. An old merge-base lacks `benchmark_runner`, and
+/// upstream plans to delete `dfbench`, so naming a missing bin would fail the
+/// whole build. With neither bin present, the args build the default targets.
+fn bench_bin_build_args(benchmarks_dir: &Path) -> Vec<&'static str> {
+    let mut args = vec!["build", "--release"];
+    for bin in BENCH_BINS {
+        if benchmarks_dir.join(format!("src/bin/{bin}.rs")).exists() {
+            args.extend(["--bin", bin]);
+        }
+    }
+    args
+}
+
 /// Datasets a Criterion bench target needs generated before it can run.
 fn required_datasets(bench_name: &str) -> &'static [&'static str] {
     match bench_name {
@@ -1315,6 +1333,33 @@ mod tests {
         assert_eq!(
             last_assignment(&args, "DATAFUSION_RUNTIME_TEMP_DIRECTORY"),
             None
+        );
+    }
+
+    #[test]
+    fn bench_bin_build_args_skips_missing_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bench_bin_build_args(dir.path()), ["build", "--release"]);
+
+        let bin_dir = dir.path().join("src/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("benchmark_runner.rs"), "").unwrap();
+        assert_eq!(
+            bench_bin_build_args(dir.path()),
+            ["build", "--release", "--bin", "benchmark_runner"]
+        );
+
+        std::fs::write(bin_dir.join("dfbench.rs"), "").unwrap();
+        assert_eq!(
+            bench_bin_build_args(dir.path()),
+            [
+                "build",
+                "--release",
+                "--bin",
+                "dfbench",
+                "--bin",
+                "benchmark_runner"
+            ]
         );
     }
 
