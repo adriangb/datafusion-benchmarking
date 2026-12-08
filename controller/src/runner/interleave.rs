@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 use crate::runner::execution::CommandRun;
 use crate::runner::shell;
@@ -93,21 +93,34 @@ pub struct Suite {
 
 /// The interleavable form of `bench`, or `None` if the runner has none.
 ///
-/// The arguments match what `bench.sh` (or the runner's direct TPC-H path)
-/// passes for a sequential run, so both modes measure the same thing.
+/// The arguments match what the `dfbench`-based `bench.sh` passed for a
+/// sequential run, so both modes measure the same thing.
 /// `--iterations` is left out: in lockstep mode the orchestrator decides
 /// every iteration.
 pub async fn suite(bench: &str, bench_benchmarks: &Path) -> Result<Option<Suite>> {
-    if let Some((tpch_args, results_filename)) = super::bench_datafusion::tpch_direct_args(bench) {
-        let sf = flag_value(&tpch_args, "--scale-factor").context("tpch args lack a scale")?;
-        let mut args = without_flag(tpch_args.clone(), "--iterations");
+    if let Some((sf, in_mem)) = tpch_layout(bench) {
+        let mut args: Vec<String> = [
+            "tpch",
+            "--scale-factor",
+            sf,
+            "--format",
+            "parquet",
+            "--prefer_hash_join",
+            "true",
+        ]
+        .map(String::from)
+        .into();
+        if in_mem {
+            args.push("-m".into());
+        }
         args.extend([
             "--path".into(),
             path_arg(&bench_benchmarks.join(format!("data/tpch_sf{sf}"))),
         ]);
+        let prefix = if in_mem { "tpch_mem" } else { "tpch" };
         return Ok(Some(Suite {
             args,
-            results_filename,
+            results_filename: format!("{prefix}_sf{sf}.json"),
         }));
     }
     let Some((data, queries_dir, pushdown)) = clickbench_layout(bench) else {
@@ -130,6 +143,17 @@ pub async fn suite(bench: &str, bench_benchmarks: &Path) -> Result<Option<Suite>
     }))
 }
 
+/// (scale factor, in memory) of a TPC-H benchmark.
+fn tpch_layout(bench: &str) -> Option<(&'static str, bool)> {
+    Some(match bench {
+        "tpch" => ("1", false),
+        "tpch10" => ("10", false),
+        "tpch_mem" => ("1", true),
+        "tpch_mem10" => ("10", true),
+        _ => return None,
+    })
+}
+
 /// (data path under `data/`, queries dir, `--pushdown`) as `bench.sh` uses them.
 fn clickbench_layout(bench: &str) -> Option<(&'static str, &'static str, bool)> {
     Some(match bench {
@@ -139,26 +163,6 @@ fn clickbench_layout(bench: &str) -> Option<(&'static str, &'static str, bool)> 
         "clickbench_extended" => ("hits.parquet", "queries/clickbench/extended", false),
         _ => return None,
     })
-}
-
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    let i = args.iter().position(|a| a == flag)?;
-    args.get(i + 1).map(String::as_str)
-}
-
-fn without_flag(args: Vec<String>, flag: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut skip_value = false;
-    for arg in args {
-        if skip_value {
-            skip_value = false;
-        } else if arg == flag {
-            skip_value = true;
-        } else {
-            out.push(arg);
-        }
-    }
-    out
 }
 
 fn path_arg(path: &Path) -> String {
@@ -374,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tpch_suite_matches_the_direct_run_without_iterations() {
+    async fn tpch_suite_matches_bench_sh_without_iterations() {
         let suite = suite("tpch10", Path::new("/b")).await.unwrap().unwrap();
         assert_eq!(
             suite.args,
