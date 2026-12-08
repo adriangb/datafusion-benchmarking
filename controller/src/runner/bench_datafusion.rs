@@ -565,11 +565,11 @@ async fn run_criterion_side(
     execute(&harness, &plan).await
 }
 
-/// One side of a `bench.sh` / `dfbench` comparison.
+/// One side of a `bench.sh` comparison.
 struct ShellSide<'a> {
     /// `base` or `branch`, for logs, spill directories and error context.
     label: &'a str,
-    /// The side's DataFusion checkout, which holds its `dfbench` build.
+    /// The side's DataFusion checkout, which holds its prebuilt bench binaries.
     dir: &'a Path,
     /// `RESULTS_NAME` for `bench.sh`: the side's directory under `results/`.
     results_name: &'a str,
@@ -629,15 +629,17 @@ async fn run_interleaved(
         ));
     };
     let script = branch.dir.join("benchmarks/interleave.py");
-    let base_dfbench = base.dir.join("target/release/dfbench");
-    let branch_dfbench = branch.dir.join("target/release/dfbench");
-    if let Some(reason) =
-        interleave::unsupported_reason(&script, &suite, &base_dfbench, &branch_dfbench).await
-    {
-        return Ok(Err(reason));
-    }
+    let base_bin_dir = base.dir.join("target/release");
+    let branch_bin_dir = branch.dir.join("target/release");
+    let binary = match interleave::binary(&script, &suite, &base_bin_dir, &branch_bin_dir).await {
+        Ok(binary) => binary,
+        Err(reason) => return Ok(Err(reason)),
+    };
 
-    info!("** Running {bench} base and branch interleaved **");
+    info!(
+        "** Running {bench} base and branch interleaved with {} **",
+        binary.name()
+    );
     for side in [base, branch] {
         tokio::fs::create_dir_all(side.results_dir)
             .await
@@ -651,13 +653,14 @@ async fn run_interleaved(
         &script,
         options,
         &suite,
+        binary,
         &interleave::Side {
-            dfbench: &base_dfbench,
+            bin_dir: &base_bin_dir,
             results_file: &base_file,
             extra_env: base.extra_env,
         },
         &interleave::Side {
-            dfbench: &branch_dfbench,
+            bin_dir: &branch_bin_dir,
             results_file: &branch_file,
             extra_env: branch.extra_env,
         },
