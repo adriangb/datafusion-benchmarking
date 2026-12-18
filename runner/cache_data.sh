@@ -21,6 +21,11 @@ BUCKET="${DATA_CACHE_BUCKET:-}"
 # prints the exact line below and exits 1. That means "no data step", not a
 # failed generation, so the run goes ahead. If the name is unknown to
 # `bench.sh run` as well, the run step fails and reports it.
+#
+# This matches bench.sh's message text, so it is a stopgap: once
+# apache/datafusion#28441 gives every `bench.sh run` suite a `data` branch,
+# delete status 2 and the test
+# `cache_data_script_treats_missing_data_step_as_nothing_to_generate`.
 generate_data() {
   local out status
   out=$(mktemp)

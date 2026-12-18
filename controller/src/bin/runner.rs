@@ -58,7 +58,7 @@ async fn main() {
         // Repeat the failed step on its own last, so a log tail (the
         // controller's failure comment quotes one) still names it.
         let step = failed_step(&e);
-        error!(step, "benchmark failed");
+        error!(step, "failed step");
         if runner_posts_failure_comment(&config.poster_mode, config.bench_type) {
             post_error_comment(&config, &poster, &step).await;
         }
@@ -72,7 +72,12 @@ async fn main() {
 /// One line naming what failed: the error's outermost context. An error with
 /// no context is a command's own message, whose output follows its first line.
 fn failed_step(e: &anyhow::Error) -> String {
-    e.to_string().lines().next().unwrap_or_default().to_string()
+    e.to_string()
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or("unknown step")
+        .to_string()
 }
 
 /// Proxy-mode runs are reconciled by the controller, which owns their
@@ -171,5 +176,8 @@ mod tests {
 
         let bare = anyhow::anyhow!("cargo exited with code 101\nstdout:\n...");
         assert_eq!(failed_step(&bare), "cargo exited with code 101");
+
+        let empty = anyhow::anyhow!("");
+        assert_eq!(failed_step(&empty), "unknown step");
     }
 }

@@ -879,6 +879,11 @@ async fn cache_data(bench: &str, bench_dir: &str) -> Result<()> {
 
 /// [`cache_data`] with the wrapper's path injectable, for tests. Falls back to
 /// `bench.sh data` when the wrapper is absent (e.g. outside the runner image).
+///
+/// The fallback does not share the wrapper's "no data step" exception: there,
+/// a suite with no `bench.sh data` branch (e.g. `array_agg_distinct`, see
+/// apache/datafusion#28441) fails here instead of running. Only the wrapper is
+/// used in production, so the exception lives there alone.
 async fn generate_data(cache_script: &Path, bench: &str, bench_dir: &Path) -> Result<()> {
     let result = if cache_script.exists() {
         shell::run_command(
@@ -1286,21 +1291,8 @@ mod tests {
         path
     }
 
-    /// Run `generate_data` as the data step of a data-then-run sequence, the
-    /// way `run` does, and report whether the run step was reached.
-    async fn data_then_run(cache_script: &Path, bench_dir: &Path) -> (Result<()>, bool) {
-        let mut ran = false;
-        let result = async {
-            generate_data(cache_script, "tpch", bench_dir).await?;
-            ran = true;
-            Ok(())
-        }
-        .await;
-        (result, ran)
-    }
-
     #[tokio::test]
-    async fn failed_data_step_from_wrapper_is_an_error_and_skips_the_run() {
+    async fn failed_wrapper_returns_error_naming_step_and_generator_output() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_script(
             dir.path(),
@@ -1308,17 +1300,16 @@ mod tests {
             "echo 'tpcgen-cli could not be found' >&2; exit 1",
         );
 
-        let (result, ran) = data_then_run(&script, dir.path()).await;
-
-        let err = result.expect_err("a failed data step must fail the job");
-        assert!(!ran, "the run step must not be reached");
+        let err = generate_data(&script, "tpch", dir.path())
+            .await
+            .expect_err("a failed data step must be an error");
         let msg = format!("{err:#}");
         assert!(msg.starts_with("data generation failed for tpch"), "{msg}");
         assert!(msg.contains("tpcgen-cli could not be found"), "{msg}");
     }
 
     #[tokio::test]
-    async fn failed_data_step_from_bench_sh_fallback_is_an_error() {
+    async fn failed_bench_sh_fallback_returns_error_with_generator_output() {
         let dir = tempfile::tempdir().unwrap();
         write_script(
             dir.path(),
@@ -1327,22 +1318,18 @@ mod tests {
         );
         let missing_wrapper = dir.path().join("no-such-cache_data.sh");
 
-        let (result, ran) = data_then_run(&missing_wrapper, dir.path()).await;
-
-        let err = result.expect_err("a failed bench.sh data must fail the job");
-        assert!(!ran);
+        let err = generate_data(&missing_wrapper, "tpch", dir.path())
+            .await
+            .expect_err("a failed bench.sh data must be an error");
         assert!(format!("{err:#}").contains("no generator for tpch"));
     }
 
     #[tokio::test]
-    async fn successful_data_step_reaches_the_run() {
+    async fn successful_wrapper_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_script(dir.path(), "cache_data.sh", "echo \"Cache HIT: $1\"");
 
-        let (result, ran) = data_then_run(&script, dir.path()).await;
-
-        result.unwrap();
-        assert!(ran);
+        generate_data(&script, "tpch", dir.path()).await.unwrap();
     }
 
     /// What `bench.sh data` does for a name it has no branch for: print this
