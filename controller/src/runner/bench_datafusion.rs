@@ -1344,4 +1344,96 @@ mod tests {
         result.unwrap();
         assert!(ran);
     }
+
+    /// What `bench.sh data` does for a name it has no branch for: print this
+    /// line (then usage) on stdout and exit 1.
+    const UNKNOWN_DATA_BENCH_SH: &str =
+        r#"echo "Error: unknown benchmark '$2' for data generation"; echo "usage..."; exit 1"#;
+
+    /// Outcome of one run of the real `runner/cache_data.sh`.
+    struct ScriptRun {
+        success: bool,
+        stdout: String,
+        /// `bench-cache` invocations, one per line (`download …`, `upload …`).
+        cache_calls: String,
+    }
+
+    /// Run `runner/cache_data.sh tpch <dir>` against a stub `bench.sh` with
+    /// `bench_sh_body`, and a stub `bench-cache` whose download always misses.
+    fn run_cache_data_script(bench_sh_body: &str, bucket: Option<&str>) -> ScriptRun {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = dir.path().join("cache_calls");
+        write_script(dir.path(), "bench.sh", bench_sh_body);
+        write_script(
+            &bin,
+            "bench-cache",
+            &format!(
+                "echo \"$1\" >> '{}'; [ \"$1\" = download ] && exit 1; exit 0",
+                calls.display()
+            ),
+        );
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runner/cache_data.sh");
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script)
+            .args(["tpch", &dir.path().to_string_lossy()])
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env_remove("DATA_CACHE_BUCKET");
+        if let Some(bucket) = bucket {
+            cmd.env("DATA_CACHE_BUCKET", bucket);
+        }
+        let out = cmd.output().unwrap();
+        ScriptRun {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            cache_calls: std::fs::read_to_string(&calls).unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn cache_data_script_treats_missing_data_step_as_nothing_to_generate() {
+        for bucket in [None, Some("bucket")] {
+            let run = run_cache_data_script(UNKNOWN_DATA_BENCH_SH, bucket);
+            assert!(run.success, "bucket={bucket:?}: {}", run.stdout);
+            assert!(
+                run.stdout.contains("No data step for tpch"),
+                "{}",
+                run.stdout
+            );
+            assert!(!run.cache_calls.contains("upload"), "{}", run.cache_calls);
+        }
+    }
+
+    #[test]
+    fn cache_data_script_fails_on_generation_failure() {
+        for bucket in [None, Some("bucket")] {
+            let run =
+                run_cache_data_script("echo 'tpcgen-cli could not be found' >&2; exit 1", bucket);
+            assert!(!run.success, "bucket={bucket:?}");
+            assert!(!run.cache_calls.contains("upload"), "{}", run.cache_calls);
+        }
+    }
+
+    #[test]
+    fn cache_data_script_unknown_line_for_another_name_is_still_a_failure() {
+        // Only bench.sh's error for *this* benchmark means "no data step".
+        let run = run_cache_data_script(
+            r#"echo "Error: unknown benchmark 'other' for data generation"; exit 1"#,
+            None,
+        );
+        assert!(!run.success, "{}", run.stdout);
+    }
+
+    #[test]
+    fn cache_data_script_uploads_generated_data_on_miss() {
+        let run = run_cache_data_script("echo generated", Some("bucket"));
+        assert!(run.success, "{}", run.stdout);
+        assert!(run.stdout.contains("Cache MISS: tpch"), "{}", run.stdout);
+        assert_eq!(run.cache_calls, "download\nupload\n");
+    }
 }
