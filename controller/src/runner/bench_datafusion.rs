@@ -18,11 +18,8 @@
 //!
 //! `compare_detail` reports wall time only, so the same `results/<side>/*.json`
 //! are additionally read here for `pool_peak_bytes` — see
-//! [`pool_peak`](super::pool_peak). The Criterion SQL harness writes the same
-//! JSON, without timings, to `results/<side>/criterion/`, which
-//! `compare_detail` does not read, so its suites get pool peaks without a
-//! second timing table. Criterion `[[bench]]` targets write no such JSON, so
-//! they have no pool peaks.
+//! [`pool_peak`](super::pool_peak). Criterion `[[bench]]` targets write no such
+//! JSON, so they have no pool peaks.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -337,8 +334,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
 
     // Compare and post results, driven by the artifacts that were produced:
     //   - results/*.json (bench.sh suites) → `bench.sh compare` + `compare_detail`
-    //   - target/criterion baselines (Criterion targets + the bench.sh SQL
-    //     harness) → `critcmp`
+    //   - target/criterion baselines (Criterion targets) → `critcmp`
     let mut report = String::new();
 
     if any_shell && results_have_json(&bench_benchmarks, &base_results_name).await {
@@ -382,7 +378,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         report.push_str(&detail);
     }
 
-    // Criterion output (from either path) lands under <side>/target/criterion.
+    // A baseline run that failed partway still leaves results to compare.
     criterion_branch_ok = criterion_branch_ok || criterion_dir_present(&branch_dir).await;
     criterion_base_ok = criterion_base_ok || criterion_dir_present(&base_dir).await;
     if criterion_branch_ok {
@@ -712,11 +708,6 @@ fn shell_side_env_args(
     let mut args: Vec<String> = vec![
         format!("DATAFUSION_DIR={}", side_dir.display()),
         format!("RESULTS_NAME={results_name}"),
-        // Suites that bench.sh runs through the Criterion SQL harness read
-        // SQL_CARGO_COMMAND; setting it unconditionally is harmless for the
-        // benchmark_runner suites (which never read it) and saves a named
-        // baseline per side for the ones that do, so we can critcmp them.
-        format!("SQL_CARGO_COMMAND=cargo bench --bench sql -- --save-baseline {results_name}"),
     ];
     args.extend(extra_env.iter().cloned());
     // After `extra_env`, so a trigger cannot move the spill files away from
@@ -731,17 +722,16 @@ fn shell_side_env_args(
 /// `TMPDIR=<spill_dir>` for the benchmark process, so its spill files land in
 /// the directory the monitor samples for "Peak spill".
 ///
-/// `benchmark_runner` and the Criterion SQL harness build their runtime with
+/// `benchmark_runner` builds its runtime with
 /// `DiskManagerBuilder::default()`, which creates its spill directory under
 /// `std::env::temp_dir()`, that is `$TMPDIR` or `/tmp`. No DataFusion binary
 /// reads a `DATAFUSION_RUNTIME_TEMP_DIRECTORY` env var (runtime settings are
 /// not part of `ConfigOptions::from_env`), so `TMPDIR` is the only knob that
 /// works for every binary `bench.sh` starts.
 ///
-/// Compilers that run inside the monitored command (`cargo bench --bench sql`)
-/// also write to `$TMPDIR`. The monitor only counts DataFusion's own spill
-/// directories, so that does not inflate the figure (see
-/// `monitor::spill_size`).
+/// Compilers that run inside the monitored command also write to `$TMPDIR`. The
+/// monitor only counts DataFusion's own spill directories, so that does not
+/// inflate the figure (see `monitor::spill_size`).
 fn spill_tmpdir_arg(spill_dir: &Path) -> String {
     format!("TMPDIR={}", spill_dir.display())
 }
@@ -1170,10 +1160,6 @@ mod tests {
         assert_eq!(
             last_assignment(&args, "CARGO_BUILD_JOBS").as_deref(),
             Some("5")
-        );
-        assert_eq!(
-            last_assignment(&args, "SQL_CARGO_COMMAND").as_deref(),
-            Some("cargo bench --bench sql -- --save-baseline HEAD")
         );
         assert_eq!(last_assignment(&args, "RUST_LOG").as_deref(), Some("debug"));
     }

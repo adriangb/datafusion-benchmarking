@@ -485,7 +485,7 @@ fn read_cpu_stat() -> Option<CpuStat> {
 ///
 /// The benchmark runs with `TMPDIR=<spill_dir>`, so everything in the process
 /// tree that writes temp files writes them here. That includes rustc, cc and
-/// the linker when the monitored command compiles (`cargo bench --bench sql`).
+/// the linker when the monitored command compiles.
 /// Only the top-level directories that a DataFusion `DiskManager` creates are
 /// counted:
 ///   - `.tmp*`: `DiskManagerMode::OsTmpDirectory` (the default, which
